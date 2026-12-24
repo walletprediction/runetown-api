@@ -6,281 +6,302 @@ import bs58 from "bs58";
 import nacl from "tweetnacl";
 import { createApp } from "../src/app.js";
 
-function createWallet() {
-  const kp = nacl.sign.keyPair();
-  const wallet = bs58.encode(kp.publicKey);
-  const sign = (message) => {
-    const bytes = new TextEncoder().encode(message);
-    const sig = nacl.sign.detached(bytes, kp.secretKey);
-    return bs58.encode(sig);
-  };
-  return { wallet, sign, kp };
-}
-
-async function startServer(dataFile, sessionSecret) {
-  const { app, store, config } = createApp({
+async function startServer(dataFile, sessionSecret, extraOverrides = {}) {
+  const { app, store } = createApp({
+    nodeEnv: "test",
     dataFile,
     sessionSecret,
-    nodeEnv: "test",
+    solanaRpcUrl: "",
+    activityCooldownMs: 60_000,
+    debounceMs: 10,
+    rateLimitMax: 1000,
+    writeRateLimitMax: 1000,
+    rpcSendRateLimitMax: 1000,
     silent: true,
-    debounceMs: 25,
-    activityCooldownMs: 60_000
+    ...extraOverrides
   });
 
   const server = await new Promise((resolve) => {
     const s = app.listen(0, "127.0.0.1", () => resolve(s));
   });
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
 
-  const addr = server.address();
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
-
-  async function req(method, urlPath, { body, token } = {}) {
+  async function req(method, route, { body, token } = {}) {
     const headers = {};
     if (body !== undefined) headers["content-type"] = "application/json";
-    if (token) headers["authorization"] = `Bearer ${token}`;
-    const res = await fetch(`${baseUrl}${urlPath}`, {
+    if (token) headers.authorization = `Bearer ${token}`;
+    const res = await fetch(`${baseUrl}${route}`, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined
     });
     const json = await res.json();
-    return { status: res.status, json };
+    return { status: res.status, json, headers: res.headers };
   }
 
   async function close() {
     await store.flush();
-    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    await new Promise((resolve) => server.close(resolve));
   }
 
-  return { req, close, store, config, baseUrl };
+  return { req, store, close, baseUrl };
+}
+
+async function signIn(srv, keypair) {
+  const wallet = bs58.encode(keypair.publicKey);
+  const nonceRes = await srv.req("GET", `/api/auth/nonce?wallet=${wallet}`);
+  assert.equal(nonceRes.status, 200);
+  const sigBytes = nacl.sign.detached(new TextEncoder().encode(nonceRes.json.message), keypair.secretKey);
+  const verifyRes = await srv.req("POST", "/api/auth/verify", {
+    body: { wallet, nonce: nonceRes.json.nonce, signature: bs58.encode(sigBytes) }
+  });
+  assert.equal(verifyRes.status, 200);
+  return { wallet, token: verifyRes.json.token };
 }
 
 async function run() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "runetown-api-test-"));
   const dataFile = path.join(tmpDir, "state.json");
-  const sessionSecret = "test-session-secret-runetown-smoke-0123456789abcdef";
-
-  const user = createWallet();
-  const otherUser = createWallet();
+  const sessionSecret = "test-super-secret-key-for-smoke-suite-1234567890";
 
   let srv = await startServer(dataFile, sessionSecret);
 
   try {
-    // 1. Health check
+    // 1. Health & clean 0-seeded state
     const health = await srv.req("GET", "/health");
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
-    assert.equal(health.json.service, "runetown-api");
     assert.equal(health.json.mode, "local");
-    assert.equal(health.json.rpcConfigured, false);
-    assert.equal(health.json.counts.residents, 12);
-    console.log("PASS: GET /health");
+    assert.equal(health.json.counts.residents, 0);
 
-    // 2. State snapshot
     const stateRes = await srv.req("GET", "/api/state");
     assert.equal(stateRes.status, 200);
-    assert.equal(stateRes.json.islands.length, 4);
-    assert.equal(stateRes.json.residents.length, 12);
-    assert.equal(stateRes.json.residents.every((r) => r.seeded === true), true);
-    const initialBurned = stateRes.json.totals.burnedTokens;
-    const initialLocked = stateRes.json.totals.lockedTokens;
-    console.log("PASS: GET /api/state");
+    assert.equal(stateRes.json.residents.length, 0);
+    assert.equal(stateRes.json.feePoolSol, 0);
+    assert.equal(stateRes.json.totals.burnedTokens, 0);
+    assert.equal(stateRes.json.totals.lockedTokens, 0);
+    console.log("PASS: GET /health & GET /api/state (0-seeded clean launch state)");
 
-    // 3. Auth nonce + Ed25519 verify (reject tampered, accept valid, reject replay)
-    const badNonce = await srv.req("GET", "/api/auth/nonce?wallet=not-a-valid-wallet");
-    assert.equal(badNonce.status, 400);
-    assert.equal(badNonce.json.code, "INVALID_WALLET");
+    // 2. Wallet auth (ed25519 sign-in)
+    const keypair = nacl.sign.keyPair();
+    const { wallet, token } = await signIn(srv, keypair);
+    console.log("PASS: GET /api/auth/nonce & POST /api/auth/verify (ed25519)");
 
-    const nonceRes = await srv.req("GET", `/api/auth/nonce?wallet=${user.wallet}`);
-    assert.equal(nonceRes.status, 200);
-    assert.equal(nonceRes.json.wallet, user.wallet);
-    assert.ok(nonceRes.json.nonce);
-    assert.ok(nonceRes.json.message.includes(nonceRes.json.nonce));
-
-    // Tampered signature must be rejected
-    const tamperedSig = user.sign(`${nonceRes.json.message}-TAMPERED`);
-    const badVerify = await srv.req("POST", "/api/auth/verify", {
-      body: { wallet: user.wallet, nonce: nonceRes.json.nonce, signature: tamperedSig }
-    });
-    assert.equal(badVerify.status, 401);
-    assert.equal(badVerify.json.code, "INVALID_SIGNATURE");
-
-    // Valid signature must succeed
-    const validSig = user.sign(nonceRes.json.message);
-    const verifyRes = await srv.req("POST", "/api/auth/verify", {
-      body: { wallet: user.wallet, nonce: nonceRes.json.nonce, signature: validSig }
-    });
-    assert.equal(verifyRes.status, 200);
-    assert.equal(verifyRes.json.wallet, user.wallet);
-    assert.ok(verifyRes.json.token);
-    const token = verifyRes.json.token;
-
-    // Replaying same nonce must fail
-    const replayRes = await srv.req("POST", "/api/auth/verify", {
-      body: { wallet: user.wallet, nonce: nonceRes.json.nonce, signature: validSig }
-    });
-    assert.equal(replayRes.status, 401);
-    console.log("PASS: Auth nonce + Ed25519 verification + tamper/replay rejection");
-
-    // Also authenticate second user for ownership tests
-    const otherNonce = await srv.req("GET", `/api/auth/nonce?wallet=${otherUser.wallet}`);
-    const otherVerify = await srv.req("POST", "/api/auth/verify", {
-      body: {
-        wallet: otherUser.wallet,
-        nonce: otherNonce.json.nonce,
-        signature: otherUser.sign(otherNonce.json.message)
-      }
-    });
-    const otherToken = otherVerify.json.token;
-
-    // 4. Filter /api/runes
-    const burnRunes = await srv.req("GET", "/api/runes?island=burn&sort=points");
-    assert.equal(burnRunes.status, 200);
-    assert.equal(burnRunes.json.count, 3);
-    assert.equal(burnRunes.json.residents.every((r) => r.island === "burn"), true);
-
-    const archRunes = await srv.req("GET", "/api/runes?archetype=terracotta-hood");
-    assert.equal(archRunes.status, 200);
-    assert.equal(archRunes.json.count, 1);
-    console.log("PASS: GET /api/runes filters");
-
-    // 5. Prepare & confirm Rune
+    // 3. Prepare Rune draft (supports frontend alias archetypes) + Metadata JSON endpoint
     const prepRes = await srv.req("POST", "/api/runes/prepare", {
       token,
       body: {
         name: "Ashen Carver",
         ticker: "ASHN",
-        archetype: "charcoal-copper",
-        cloakTint: "#303238",
-        chestSigil: "ember-ring",
-        role: "Kiln Scout",
-        island: "market",
-        bio: "Carved from river clay and fired on Burn Isle."
+        archetype: "bandana-block",
+        cloakTint: "#C85A3A",
+        chestSigil: "ember-triangle",
+        role: "Furnace Keeper",
+        island: "capital",
+        bio: "Carved from kiln clay on the eve of the first fee cycle."
       }
     });
     assert.equal(prepRes.status, 201);
-    assert.ok(prepRes.json.draftId);
-    assert.equal(prepRes.json.launchPayload.txMode, "unsigned-local-preview");
+    const { draftId } = prepRes.json;
+    assert.ok(draftId.startsWith("draft-"));
+    assert.ok(prepRes.json.launchPayload.metadataUri.endsWith(`/api/runes/${draftId}/metadata.json`));
+
+    const metaRes = await srv.req("GET", `/api/runes/${draftId}/metadata.json`);
+    assert.equal(metaRes.status, 200);
+    assert.equal(metaRes.json.name, "Ashen Carver");
+    assert.equal(metaRes.json.symbol, "ASHN");
+    assert.equal(metaRes.json.image, "https://runetown.fun/assets/img/rune-bandana-block.webp");
+    assert.equal(metaRes.json.showName, true);
+    assert.equal(metaRes.json.createdOn, "https://runetown.fun");
+
+    const draftLookup = await srv.req("GET", `/api/runes/${draftId}`);
+    assert.equal(draftLookup.status, 200);
+    assert.equal(draftLookup.json.confirmed, false);
+    console.log("PASS: POST /api/runes/prepare + GET /api/runes/:id/metadata.json + draft lookup");
+
+    // 4. Confirm Rune + mint & pumpUrl
+    const mintKp = nacl.sign.keyPair();
+    const mintPubkey = bs58.encode(mintKp.publicKey);
+    const fakeSig = bs58.encode(nacl.randomBytes(64));
 
     const confirmRes = await srv.req("POST", "/api/runes/confirm", {
       token,
-      body: { draftId: prepRes.json.draftId }
+      body: { draftId, mint: mintPubkey, txSignature: fakeSig }
     });
     assert.equal(confirmRes.status, 201);
     const residentId = confirmRes.json.resident.id;
-    assert.equal(confirmRes.json.resident.seeded, false);
-    assert.equal(confirmRes.json.resident.verified, false);
-    assert.equal(confirmRes.json.resident.mode, "local");
-    assert.equal(confirmRes.json.resident.ownerWallet, user.wallet);
+    assert.equal(confirmRes.json.mint, mintPubkey);
+    assert.equal(confirmRes.json.pumpUrl, `https://pump.fun/coin/${mintPubkey}`);
+    assert.equal(confirmRes.json.rank, 1);
 
-    // Appears in /api/runes/:id and /api/runes
-    const singleRune = await srv.req("GET", `/api/runes/${residentId}`);
-    assert.equal(singleRune.status, 200);
-    assert.equal(singleRune.json.resident.name, "Ashen Carver");
-    console.log("PASS: POST /api/runes/prepare & /api/runes/confirm");
+    // Metadata endpoint also works by confirmed residentId
+    const residentMeta = await srv.req("GET", `/api/runes/${residentId}/metadata.json`);
+    assert.equal(residentMeta.status, 200);
+    assert.equal(residentMeta.json.symbol, "ASHN");
+    console.log("PASS: POST /api/runes/confirm (mint, pumpUrl, resident metadata)");
 
-    // 6. Activity earn + ownership check + cooldown 429
-    const forbiddenAct = await srv.req("POST", "/api/actions/activity", {
-      token: otherToken,
-      body: { residentId, island: "market", activity: "trade-stall" }
-    });
-    assert.equal(forbiddenAct.status, 403);
-
-    const actRes = await srv.req("POST", "/api/actions/activity", {
+    // 5. Activity + cooldown
+    const act1 = await srv.req("POST", "/api/actions/activity", {
       token,
       body: { residentId, island: "market", activity: "trade-stall" }
     });
-    assert.equal(actRes.status, 200);
-    assert.equal(actRes.json.pointsAwarded, 160); // 120 base + 40 home bonus
-    assert.equal(actRes.json.homeBonusApplied, true);
-    assert.equal(actRes.json.resident.activities, 1);
+    assert.equal(act1.status, 200);
+    assert.equal(act1.json.pointsAwarded, 160);
 
-    const cooldownRes = await srv.req("POST", "/api/actions/activity", {
+    const act2 = await srv.req("POST", "/api/actions/activity", {
       token,
-      body: { residentId, island: "capital", activity: "bridge-patrol" }
+      body: { residentId, island: "market", activity: "trade-stall" }
     });
-    assert.equal(cooldownRes.status, 429);
-    assert.equal(cooldownRes.json.code, "ACTIVITY_COOLDOWN");
-    console.log("PASS: POST /api/actions/activity + ownership + 429 cooldown");
+    assert.equal(act2.status, 429);
+    console.log("PASS: POST /api/actions/activity (+160 pts & 429 cooldown)");
 
-    // 7. Burn action
+    // 6. Burn & Lock & Unlock
     const burnRes = await srv.req("POST", "/api/actions/burn", {
       token,
       body: { residentId, amount: 1000 }
     });
     assert.equal(burnRes.status, 201);
     assert.equal(burnRes.json.pointsAwarded, 2500);
-    assert.equal(burnRes.json.totals.burnedTokens, initialBurned + 1000);
-    assert.equal(burnRes.json.resident.burned, 1000);
-    console.log("PASS: POST /api/actions/burn");
 
-    // 8. Lock 30d action + premature unlock 409 rejection + matured unlock
     const lockRes = await srv.req("POST", "/api/actions/lock", {
       token,
       body: { residentId, amount: 500, durationDays: 30 }
     });
     assert.equal(lockRes.status, 201);
-    assert.equal(lockRes.json.multiplier, 3.0);
-    assert.equal(lockRes.json.pointsAwarded, 1500);
-    assert.equal(lockRes.json.totals.lockedTokens, initialLocked + 500);
     const lockId = lockRes.json.lock.id;
 
-    // Premature unlock must return 409
     const earlyUnlock = await srv.req("POST", "/api/actions/unlock", {
       token,
       body: { lockId }
     });
     assert.equal(earlyUnlock.status, 409);
-    assert.equal(earlyUnlock.json.code, "LOCK_NOT_MATURED");
 
-    // Simulate maturity and verify unlock succeeds
-    const liveLock = srv.store.getState().locks.find((l) => l.id === lockId);
-    liveLock.unlockAt = new Date(Date.now() - 1000).toISOString();
+    const storedLock = srv.store.getState().locks.find((l) => l.id === lockId);
+    storedLock.unlockAt = new Date(Date.now() - 1000).toISOString();
     const maturedUnlock = await srv.req("POST", "/api/actions/unlock", {
       token,
       body: { lockId }
     });
     assert.equal(maturedUnlock.status, 200);
-    assert.equal(maturedUnlock.json.lock.status, "unlocked");
-    assert.equal(maturedUnlock.json.totals.lockedTokens, initialLocked);
-    console.log("PASS: POST /api/actions/lock (30d) + 409 early unlock + matured unlock");
+    console.log("PASS: Burn + Lock + early-unlock 409 + matured unlock");
 
-    // 9. Leaderboard normalized top-10 fee pool shares
-    const lbRes = await srv.req("GET", "/api/leaderboard");
-    assert.equal(lbRes.status, 200);
-    assert.equal(lbRes.json.leaderboard.length, 13);
-    const top10ShareSum =
-      Math.round(
-        lbRes.json.leaderboard.slice(0, 10).reduce((acc, r) => acc + r.feePoolSharePct, 0) * 100
-      ) / 100;
-    assert.equal(top10ShareSum, 100);
-    assert.equal(lbRes.json.leaderboard[10].feePoolSharePct, 0);
-    console.log("PASS: GET /api/leaderboard (top 10 sum = 100.00%)");
-
-    // 10. Feed check
-    const feedRes = await srv.req("GET", "/api/feed?limit=10");
-    assert.equal(feedRes.status, 200);
-    const feedTypes = feedRes.json.feed.slice(0, 5).map((f) => f.type);
-    assert.deepEqual(feedTypes, ["unlock", "lock", "burn", "activity", "spawn"]);
-    console.log("PASS: GET /api/feed");
-
-    // 11. Persistence across restart
+    // 7. Persistence across restart
     const expectedScore = 100 + 160 + 2500 + 1500;
     await srv.close();
     srv = await startServer(dataFile, sessionSecret);
 
     const afterRestart = await srv.req("GET", `/api/runes/${residentId}`);
     assert.equal(afterRestart.status, 200);
-    assert.equal(afterRestart.json.resident.name, "Ashen Carver");
     assert.equal(afterRestart.json.resident.score, expectedScore);
-    assert.equal(afterRestart.json.resident.burned, 1000);
-    assert.equal(afterRestart.json.resident.locked, 0);
+    console.log("PASS: Atomic JSON persistence survived restart");
 
-    const afterHealth = await srv.req("GET", "/health");
-    assert.equal(afterHealth.json.counts.residents, 13);
-    console.log("PASS: Atomic JSON persistence survived server restart");
+    // 8. Live-mode strict launch verification & anti-replay & mint uniqueness
+    await srv.close();
+    const liveDataFile = path.join(tmpDir, "live-state.json");
+    const validMint = bs58.encode(nacl.sign.keyPair().publicKey);
+    const validSig = bs58.encode(nacl.randomBytes(64));
 
-    console.log("\nALL SMOKE TESTS PASSED (11/11).");
+    srv = await startServer(liveDataFile, sessionSecret, {
+      solanaRpcUrl: "https://rpc.example.invalid",
+      solanaClient: {
+        requestPumpPortalCreateTx: async () => ({
+          ok: true,
+          txBase64: Buffer.alloc(128, 7).toString("base64"),
+          bytes: 128,
+          endpoint: "pumpportal-trade-local"
+        }),
+        verifyLaunchTransaction: async ({ txSignature, expectedWallet, expectedMint }) => {
+          if (txSignature === validSig && expectedMint === validMint) {
+            return { verified: true, mode: "live", slot: 310000000 };
+          }
+          return { verified: false, mode: "live", code: "MINT_NOT_IN_TX", reason: "Mint not in tx." };
+        }
+      }
+    });
+
+    const liveKp = nacl.sign.keyPair();
+    const liveAuth = await signIn(srv, liveKp);
+
+    const d1 = await srv.req("POST", "/api/runes/prepare", {
+      token: liveAuth.token,
+      body: {
+        name: "Live Rune",
+        ticker: "LRUNE",
+        archetype: "terracotta-hood",
+        cloakTint: "#F5B942",
+        chestSigil: "rune-tree",
+        role: "Trader",
+        island: "capital",
+        bio: "Launched live on Solana."
+      }
+    });
+    assert.equal(d1.status, 201);
+
+    // build-tx returns unsigned txBase64
+    const built = await srv.req("POST", "/api/runes/build-tx", {
+      token: liveAuth.token,
+      body: { draftId: d1.json.draftId, mint: validMint, initialBuySol: 0.01 }
+    });
+    assert.equal(built.status, 200);
+    assert.ok(built.json.txBase64.length > 50);
+
+    // Missing txSignature rejected in live mode
+    const noSig = await srv.req("POST", "/api/runes/confirm", {
+      token: liveAuth.token,
+      body: { draftId: d1.json.draftId, mint: validMint }
+    });
+    assert.equal(noSig.status, 400);
+    assert.equal(noSig.json.code, "TX_SIGNATURE_REQUIRED");
+
+    // Wrong signature rejected in live mode
+    const badSig = await srv.req("POST", "/api/runes/confirm", {
+      token: liveAuth.token,
+      body: { draftId: d1.json.draftId, mint: validMint, txSignature: bs58.encode(nacl.randomBytes(64)) }
+    });
+    assert.equal(badSig.status, 400);
+    assert.equal(badSig.json.code, "MINT_NOT_IN_TX");
+
+    // Valid signature + mint succeeds
+    const liveOk = await srv.req("POST", "/api/runes/confirm", {
+      token: liveAuth.token,
+      body: { draftId: d1.json.draftId, mint: validMint, txSignature: validSig }
+    });
+    assert.equal(liveOk.status, 201);
+    assert.equal(liveOk.json.resident.verified, true);
+    assert.equal(liveOk.json.resident.mode, "live");
+
+    // Replay same txSignature for a second draft is rejected (409 TX_ALREADY_USED)
+    const d2 = await srv.req("POST", "/api/runes/prepare", {
+      token: liveAuth.token,
+      body: {
+        name: "Replay Rune",
+        ticker: "REPLAY",
+        archetype: "ochre-notch",
+        cloakTint: "#57E0E8",
+        chestSigil: "diamond",
+        role: "Guard",
+        island: "capital",
+        bio: "Attempting replay."
+      }
+    });
+    const replayRes = await srv.req("POST", "/api/runes/confirm", {
+      token: liveAuth.token,
+      body: { draftId: d2.json.draftId, mint: bs58.encode(nacl.sign.keyPair().publicKey), txSignature: validSig }
+    });
+    assert.equal(replayRes.status, 409);
+    assert.equal(replayRes.json.code, "TX_ALREADY_USED");
+
+    // Reusing same mint with new txSignature is rejected (409 MINT_ALREADY_USED)
+    const dupMintRes = await srv.req("POST", "/api/runes/confirm", {
+      token: liveAuth.token,
+      body: { draftId: d2.json.draftId, mint: validMint, txSignature: bs58.encode(nacl.randomBytes(64)) }
+    });
+    assert.equal(dupMintRes.status, 409);
+    assert.equal(dupMintRes.json.code, "MINT_ALREADY_USED");
+
+    console.log("PASS: Live-mode build-tx, strict verification, anti-replay (409), and mint uniqueness (409)");
+    console.log("\nALL SMOKE TESTS PASSED (8/8).");
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

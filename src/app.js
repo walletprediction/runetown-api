@@ -15,15 +15,25 @@ import {
 } from "./game.js";
 import { createRateLimiter } from "./rateLimit.js";
 import { ARCHETYPES, ISLAND_IDS } from "./seed.js";
-import { buildLaunchPayload, verifyTransactionSignature } from "./solana.js";
+import {
+  buildLaunchPayload,
+  buildTokenMetadata,
+  getTransactionStatus,
+  requestPumpPortalCreateTx,
+  sendSignedTransaction,
+  verifyLaunchTransaction,
+  verifyTransactionSignature
+} from "./solana.js";
 import { AtomicJsonStore } from "./store.js";
 import {
   activitySchema,
   authVerifySchema,
+  buildTxSchema,
   burnSchema,
   confirmRuneSchema,
   lockSchema,
   prepareRuneSchema,
+  sendTxSchema,
   unlockSchema
 } from "./validation.js";
 
@@ -49,6 +59,15 @@ export function createApp(configOverrides = {}) {
     debounceMs: configOverrides.debounceMs ?? 100
   });
   store.init();
+
+  const solana = {
+    requestPumpPortalCreateTx,
+    sendSignedTransaction,
+    getTransactionStatus,
+    verifyLaunchTransaction,
+    verifyTransactionSignature,
+    ...(configOverrides.solanaClient || {})
+  };
 
   const auth = new AuthService({ sessionSecret: config.sessionSecret });
   const startedAtMs = Date.now();
@@ -88,6 +107,10 @@ export function createApp(configOverrides = {}) {
   const writeLimiter = createRateLimiter({
     windowMs: 60_000,
     max: configOverrides.writeRateLimitMax ?? 60
+  });
+  const rpcSendLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: configOverrides.rpcSendRateLimitMax ?? 20
   });
 
   app.use("/api", generalLimiter);
@@ -171,25 +194,49 @@ export function createApp(configOverrides = {}) {
     res.json({ count: list.length, residents: list });
   });
 
-  // 5b. GET /api/runes/:id
+  // 5a. GET /api/runes/:id/metadata.json (Metaplex / Pump.fun standard token metadata)
+  app.get("/api/runes/:id/metadata.json", (req, res) => {
+    const state = store.getState();
+    const record =
+      state.residents.find((r) => r.id === req.params.id) ||
+      state.drafts?.[req.params.id] ||
+      null;
+    if (!record) {
+      return res.status(404).json({ error: "Rune metadata not found.", code: "NOT_FOUND" });
+    }
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.json(buildTokenMetadata(record));
+  });
+
+  // 5b. GET /api/runes/:id (supports both confirmed residents and drafts)
   app.get("/api/runes/:id", (req, res) => {
     const state = store.getState();
     const resident = state.residents.find((r) => r.id === req.params.id);
-    if (!resident) {
-      return res.status(404).json({ error: "Rune resident not found.", code: "NOT_FOUND" });
+    if (resident) {
+      const leaderboard = computeLeaderboard(state);
+      const entry = leaderboard.find((l) => l.id === resident.id);
+      const locks = state.locks.filter((l) => l.residentId === resident.id);
+      const burns = state.burns.filter((b) => b.residentId === resident.id);
+      return res.json({
+        resident,
+        rank: entry?.rank ?? null,
+        feePoolSharePct: entry?.feePoolSharePct ?? 0,
+        estimatedPayoutSol: entry?.estimatedPayoutSol ?? 0,
+        burns,
+        locks
+      });
     }
-    const leaderboard = computeLeaderboard(state);
-    const entry = leaderboard.find((l) => l.id === resident.id);
-    const locks = state.locks.filter((l) => l.residentId === resident.id);
-    const burns = state.burns.filter((b) => b.residentId === resident.id);
-    res.json({
-      resident,
-      rank: entry?.rank ?? null,
-      feePoolSharePct: entry?.feePoolSharePct ?? 0,
-      estimatedPayoutSol: entry?.estimatedPayoutSol ?? 0,
-      burns,
-      locks
-    });
+
+    const draft = state.drafts?.[req.params.id];
+    if (draft) {
+      return res.json({
+        draft,
+        confirmed: Boolean(draft.confirmed),
+        metadata: buildTokenMetadata(draft)
+      });
+    }
+
+    return res.status(404).json({ error: "Rune resident not found.", code: "NOT_FOUND" });
   });
 
   // 6. POST /api/runes/prepare
@@ -254,14 +301,128 @@ export function createApp(configOverrides = {}) {
     });
   });
 
-  // 7. POST /api/runes/confirm
+  // 6b. POST /api/runes/build-tx (real PumpPortal unsigned VersionedTransaction proxy)
+  app.post("/api/runes/build-tx", writeLimiter, requireAuth(auth), async (req, res, next) => {
+    try {
+      const body = parseBody(buildTxSchema, req, res);
+      if (!body) return;
+
+      const state = store.getState();
+      const draft = state.drafts?.[body.draftId];
+      if (!draft) {
+        return res.status(404).json({ error: "Rune draft not found.", code: "DRAFT_NOT_FOUND" });
+      }
+      if (draft.wallet !== req.auth.wallet) {
+        return res.status(403).json({ error: "Draft belongs to another wallet.", code: "FORBIDDEN" });
+      }
+      if (draft.confirmed) {
+        return res.status(409).json({ error: "Rune draft has already been confirmed.", code: "DRAFT_ALREADY_CONFIRMED" });
+      }
+      if (state.residents.some((r) => r.mint === body.mint)) {
+        return res.status(409).json({ error: "Token mint is already registered to another Rune.", code: "MINT_ALREADY_USED" });
+      }
+
+      const baseUrl = (config.publicBaseUrl || "https://runetown-api.onrender.com").replace(/\/+$/, "");
+      const metadataUri = `${baseUrl}/api/runes/${encodeURIComponent(draft.id)}/metadata.json`;
+
+      const built = await solana.requestPumpPortalCreateTx({
+        wallet: req.auth.wallet,
+        mint: body.mint,
+        name: draft.name,
+        symbol: draft.ticker,
+        metadataUri,
+        initialBuySol: body.initialBuySol,
+        slippage: 10,
+        priorityFee: 0.0005
+      });
+
+      if (!built.ok) {
+        return res.status(502).json({
+          error: built.error || "Failed to build unsigned Pump.fun launch transaction.",
+          code: "PUMPPORTAL_ERROR",
+          upstreamStatus: built.upstreamStatus ?? 502
+        });
+      }
+
+      res.json({
+        txBase64: built.txBase64,
+        mint: body.mint,
+        metadataUri,
+        initialBuySol: body.initialBuySol,
+        endpoint: built.endpoint || "pumpportal-trade-local"
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 6c. POST /api/solana/send-tx (server-side RPC broadcast proxy; zero private keys touched)
+  app.post("/api/solana/send-tx", rpcSendLimiter, requireAuth(auth), async (req, res, next) => {
+    try {
+      const body = parseBody(sendTxSchema, req, res);
+      if (!body) return;
+
+      const sent = await solana.sendSignedTransaction({
+        rpcUrl: config.solanaRpcUrl,
+        signedTxBase64: body.signedTxBase64
+      });
+
+      if (!sent.ok) {
+        return res.status(sent.status || 400).json({
+          error: sent.error,
+          code: sent.code || "SOLANA_SEND_FAILED",
+          rpcError: sent.rpcError || undefined
+        });
+      }
+
+      res.json({ signature: sent.signature });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 6d. GET /api/solana/tx/:signature (server-side RPC confirmation status proxy)
+  app.get("/api/solana/tx/:signature", async (req, res, next) => {
+    try {
+      const sig = String(req.params.signature || "").trim();
+      if (sig.length < 32 || sig.length > 128 || !/^[1-9A-HJ-NP-Za-km-z]+$/.test(sig)) {
+        return res.status(400).json({ error: "Invalid base58 transaction signature.", code: "INVALID_SIGNATURE" });
+      }
+
+      const st = await solana.getTransactionStatus({
+        rpcUrl: config.solanaRpcUrl,
+        signature: sig
+      });
+
+      if (!st.ok) {
+        return res.status(st.status || 502).json({ error: st.error, code: st.code || "RPC_ERROR" });
+      }
+
+      res.json({
+        signature: st.signature,
+        found: st.found,
+        confirmed: st.confirmed,
+        confirmationStatus: st.confirmationStatus,
+        err: st.err,
+        slot: st.slot
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 7. POST /api/runes/confirm (hardened anti-cheat / anti-replay launch verification)
   app.post("/api/runes/confirm", writeLimiter, requireAuth(auth), async (req, res, next) => {
     try {
       const body = parseBody(confirmRuneSchema, req, res);
       if (!body) return;
 
       const state = store.getState();
-      const draft = state.drafts[body.draftId];
+      if (!Array.isArray(state.usedTxSignatures)) {
+        state.usedTxSignatures = [];
+      }
+
+      const draft = state.drafts?.[body.draftId];
       if (!draft) {
         return res.status(404).json({ error: "Rune draft not found.", code: "DRAFT_NOT_FOUND" });
       }
@@ -272,22 +433,54 @@ export function createApp(configOverrides = {}) {
         return res.status(409).json({ error: "Rune draft has already been confirmed.", code: "DRAFT_ALREADY_CONFIRMED" });
       }
 
+      if (body.txSignature && state.usedTxSignatures.includes(body.txSignature)) {
+        return res.status(409).json({
+          error: "This transaction signature has already been used to launch a Rune.",
+          code: "TX_ALREADY_USED"
+        });
+      }
+
+      if (body.mint && state.residents.some((r) => r.mint === body.mint)) {
+        return res.status(409).json({
+          error: "This token mint is already claimed by another Rune.",
+          code: "MINT_ALREADY_USED"
+        });
+      }
+
       let verified = false;
       let txMode = "local";
-      if (config.rpcConfigured) {
-        const check = await verifyTransactionSignature({
+      if (config.mode === "live") {
+        if (!body.txSignature) {
+          return res.status(400).json({
+            error: "A confirmed Solana launch transaction signature is required.",
+            code: "TX_SIGNATURE_REQUIRED"
+          });
+        }
+        if (!body.mint) {
+          return res.status(400).json({
+            error: "A valid launched token mint address is required.",
+            code: "MINT_REQUIRED"
+          });
+        }
+
+        const check = await solana.verifyLaunchTransaction({
           rpcUrl: config.solanaRpcUrl,
-          txSignature: body.txSignature
+          txSignature: body.txSignature,
+          expectedWallet: req.auth.wallet,
+          expectedMint: body.mint
         });
+
         if (!check.verified) {
           return res.status(400).json({
-            error: check.reason || "Transaction confirmation failed.",
-            code: "TX_NOT_CONFIRMED"
+            error: check.reason || "Launch transaction verification failed.",
+            code: check.code || "TX_NOT_CONFIRMED"
           });
         }
         verified = true;
         txMode = "live";
       }
+
+      const pumpUrl = body.mint ? `https://pump.fun/coin/${body.mint}` : null;
 
       const resident = {
         id: `rune-${crypto.randomBytes(6).toString("hex")}`,
@@ -302,6 +495,7 @@ export function createApp(configOverrides = {}) {
         ownerWallet: req.auth.wallet,
         mint: body.mint || null,
         txSignature: body.txSignature || null,
+        pumpUrl,
         verified,
         mode: txMode,
         seeded: false,
@@ -315,6 +509,9 @@ export function createApp(configOverrides = {}) {
 
       draft.confirmed = true;
       draft.residentId = resident.id;
+      if (body.txSignature) {
+        state.usedTxSignatures.push(body.txSignature);
+      }
       state.residents.push(resident);
 
       const feedEvent = appendFeed(state, {
@@ -322,7 +519,7 @@ export function createApp(configOverrides = {}) {
         residentId: resident.id,
         residentName: resident.name,
         island: resident.island,
-        summary: `${resident.name} ($${resident.ticker}) was carved and arrived on ${resident.island} isle.`,
+        summary: `${resident.name} ($${resident.ticker}) launched on Pump.fun and arrived on ${resident.island} isle.`,
         pointsDelta: 100,
         seeded: false
       });
@@ -333,6 +530,15 @@ export function createApp(configOverrides = {}) {
 
       res.status(201).json({
         resident,
+        mint: resident.mint,
+        txSignature: resident.txSignature,
+        pumpUrl,
+        token: {
+          mint: resident.mint,
+          name: resident.name,
+          symbol: resident.ticker,
+          pumpUrl
+        },
         rank: entry?.rank ?? state.residents.length,
         poolSharePct: entry?.feePoolSharePct ?? 0,
         feedEvent
@@ -421,7 +627,7 @@ export function createApp(configOverrides = {}) {
       let verified = false;
       let txMode = "local";
       if (config.rpcConfigured) {
-        const check = await verifyTransactionSignature({
+        const check = await solana.verifyTransactionSignature({
           rpcUrl: config.solanaRpcUrl,
           txSignature: body.txSignature
         });
@@ -498,7 +704,7 @@ export function createApp(configOverrides = {}) {
       let verified = false;
       let txMode = "local";
       if (config.rpcConfigured) {
-        const check = await verifyTransactionSignature({
+        const check = await solana.verifyTransactionSignature({
           rpcUrl: config.solanaRpcUrl,
           txSignature: body.txSignature
         });
