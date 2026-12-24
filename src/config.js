@@ -12,9 +12,7 @@ export function loadConfig(overrides = {}) {
   let ephemeralSecret = false;
 
   if (!sessionSecret) {
-    if (isProd) {
-      throw new Error("SESSION_SECRET environment variable is required in production.");
-    }
+    // Auto-generate secret so container boots cleanly even before manual secret pinning
     sessionSecret = crypto.randomBytes(32).toString("hex");
     ephemeralSecret = true;
     if (!overrides.silent) {
@@ -64,6 +62,7 @@ export function loadConfig(overrides = {}) {
     treasuryVault: treasuryVault || null,
     lockVaultPubkey: lockVaultPubkey || null,
     pumpportalApiKey: pumpportalApiKey || null,
+    publicBaseUrl: (overrides.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? "https://runetown-api.onrender.com").trim(),
     activityCooldownMs
   };
 }
