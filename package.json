@@ -1,0 +1,23 @@
+{
+  "name": "runetown-api",
+  "version": "1.0.0",
+  "description": "Standalone backend API for RuneTown (runetown.fun, $RUNETOWN)",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node tests/smoke.mjs"
+  },
+  "dependencies": {
+    "bs58": "^6.0.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.1.0",
+    "tweetnacl": "^1.0.3",
+    "zod": "^3.24.2"
+  }
+}
