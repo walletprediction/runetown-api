@@ -249,147 +249,28 @@ const SEED_RESIDENTS = [
   }
 ];
 
-export function createSeedState() {
-  const now = Date.now();
-  const residents = SEED_RESIDENTS.map((r, idx) => ({
-    id: r.id,
-    name: r.name,
-    ticker: r.ticker,
-    archetype: r.archetype,
-    cloakTint: r.cloakTint,
-    chestSigil: r.chestSigil,
-    role: r.role,
-    island: r.island,
-    bio: r.bio,
-    ownerWallet: r.ownerWallet,
-    mint: null,
-    txSignature: null,
-    verified: false,
-    mode: "local",
-    seeded: true,
-    score: r.basePoints,
-    burned: r.burned,
-    locked: r.locked,
-    activities: r.activities,
-    lastActivityAt: null,
-    createdAt: new Date(now - (SEED_RESIDENTS.length - idx) * 3_600_000).toISOString()
-  }));
-
-  const burns = residents.map((r, idx) => ({
-    id: `burn-seed-${String(idx + 1).padStart(2, "0")}`,
-    residentId: r.id,
-    residentName: r.name,
-    wallet: r.ownerWallet,
-    amount: r.burned,
-    pointsAwarded: Math.round(r.burned * 2.5 * 100) / 100,
-    txSignature: null,
-    verified: false,
-    mode: "local",
-    seeded: true,
-    createdAt: new Date(now - (idx + 2) * 1_800_000).toISOString()
-  }));
-
-  const locks = residents.map((r, idx) => {
-    const durationDays = idx % 3 === 0 ? 90 : idx % 3 === 1 ? 30 : 7;
-    const multiplier = durationDays === 90 ? 6.0 : durationDays === 30 ? 3.0 : 1.5;
-    const createdMs = now - (idx + 1) * 2_400_000;
-    return {
-      id: `lock-seed-${String(idx + 1).padStart(2, "0")}`,
-      residentId: r.id,
-      residentName: r.name,
-      wallet: r.ownerWallet,
-      amount: r.locked,
-      durationDays,
-      multiplier,
-      pointsAwarded: Math.round(r.locked * multiplier * 100) / 100,
-      status: "locked",
-      txSignature: null,
-      verified: false,
-      mode: "local",
-      seeded: true,
-      createdAt: new Date(createdMs).toISOString(),
-      unlockAt: new Date(createdMs + durationDays * 86_400_000).toISOString(),
-      unlockedAt: null
-    };
-  });
-
-  const feed = [
-    {
-      id: "feed-seed-01",
-      type: "burn",
-      residentId: "rune-seed-01",
-      residentName: "Kaelen the Kilnkeeper",
-      island: "burn",
-      summary: "Kaelen the Kilnkeeper stoked the Obsidian Furnace and burned 4,200 $RUNETOWN.",
-      pointsDelta: 10500,
-      seeded: true,
-      createdAt: new Date(now - 900_000).toISOString()
-    },
-    {
-      id: "feed-seed-02",
-      type: "lock",
-      residentId: "rune-seed-02",
-      residentName: "Bramwell Stone",
-      island: "lock",
-      summary: "Bramwell Stone sealed 3,200 $RUNETOWN in a 30d Monolith Lock (3.0x).",
-      pointsDelta: 9600,
-      seeded: true,
-      createdAt: new Date(now - 1_500_000).toISOString()
-    },
-    {
-      id: "feed-seed-03",
-      type: "activity",
-      residentId: "rune-seed-03",
-      residentName: "Vesper Lamp",
-      island: "capital",
-      summary: "Vesper Lamp completed bridge-patrol across Capital Isle.",
-      pointsDelta: 140,
-      seeded: true,
-      createdAt: new Date(now - 2_100_000).toISOString()
-    },
-    {
-      id: "feed-seed-04",
-      type: "activity",
-      residentId: "rune-seed-05",
-      residentName: "Dorian Slate",
-      island: "market",
-      summary: "Dorian Slate worked trade-stall on Market Isle.",
-      pointsDelta: 150,
-      seeded: true,
-      createdAt: new Date(now - 2_700_000).toISOString()
-    },
-    {
-      id: "feed-seed-05",
-      type: "lock",
-      residentId: "rune-seed-04",
-      residentName: "Mossback Orin",
-      island: "lock",
-      summary: "Mossback Orin inscribed a 90d Monolith Lock for 2,900 $RUNETOWN (6.0x).",
-      pointsDelta: 17400,
-      seeded: true,
-      createdAt: new Date(now - 3_300_000).toISOString()
-    },
-    {
-      id: "feed-seed-06",
-      type: "burn",
-      residentId: "rune-seed-08",
-      residentName: "Cinder Hal",
-      island: "burn",
-      summary: "Cinder Hal incinerated 2,300 $RUNETOWN at Burn Isle.",
-      pointsDelta: 5750,
-      seeded: true,
-      createdAt: new Date(now - 4_000_000).toISOString()
-    }
-  ];
-
+export function createSeedState(now = Date.now()) {
+  // Fresh launch state: all player stats and counters start at 0.
   return {
     version: 1,
-    feePoolSol: 14.8,
+    feePoolSol: 0,
     nextPayoutAt: new Date(now + 24 * 60 * 60 * 1000).toISOString(),
-    residents,
+    residents: [],
     drafts: {},
-    burns,
-    locks,
-    feed
+    burns: [],
+    locks: [],
+    feed: [
+      {
+        id: "feed-launch-01",
+        type: "system",
+        residentId: null,
+        residentName: "RuneTown",
+        island: "capital",
+        summary: "RuneTown is live. Spawn the first Rune to claim rank #1.",
+        pointsDelta: 0,
+        seeded: true,
+        createdAt: new Date(now).toISOString()
+      }
+    ]
   };
 }
